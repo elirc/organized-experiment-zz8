@@ -24,6 +24,10 @@
 8. `src/lib/http/api-response.ts` — `handleRouteError()` returns the rejection payload.
 9. Returns `403`.
 
+**Correction:** steps 3 and 4 are in the wrong order. `POST()` calls `buildRouteContext()` first (`src/app/api/employees/route.ts:24`) and only then `createEmployeeSchema.parse()` (line 25). Also, the form in step 1 runs the same schema in the browser through `zodResolver` (`employee-directory.tsx:23-24`), so a malformed form never reaches the API; a malformed **API** call from an employee gets 500, not 403 (finding A2 in auth-and-permissions.md).
+
+**Clarification for step 1:** the form is shown to every role, including EMPLOYEE. There is no UI role check; the 403 comes back as the mutation error.
+
 ## Flow: Self Review Submission
 1. `src/components/reviews/review-cycle-panel.tsx` — submit button calls `useSubmitSelfReview()`.
 2. `src/hooks/useReviewCycles.ts` — mutation posts to `/api/review-cycles/[cycleId]/submit-self-review`.
@@ -66,3 +70,95 @@
 6. `src/jobs/process-queued-integration-jobs.ts` — claims queued jobs, completes them, and appends logs.
 7. `src/repositories/integration-repository.ts` — `claimQueuedJobs()`, `completeJob()`, and `addLog()` perform the tenant-scoped writes.
 8. Returns `IntegrationJobRecord[]`.
+
+**Clarification for step 6:** "claims queued jobs" is a read followed by separate per-row updates (`src/repositories/integration-repository.ts:135-168`). It is not an atomic claim. See the race trace below.
+
+---
+
+## Additional flows (2026-10 docs pass)
+
+Every step below cites the line that does the work. "(run)" marks flows that were executed in the scratch harness described in [testing-rationale.md](testing-rationale.md#checks-that-were-run-for-these-docs).
+
+## Flow: A request with no demo headers (run)
+
+1. Any client sends `GET /api/employees` with no `x-demo-*` headers (curl, a server component, a test that forgot them).
+2. `src/app/api/employees/route.ts:14` calls `buildRouteContext(request)`.
+3. `src/lib/auth/session.ts:17` reads `x-demo-user-id`, gets `null`, and substitutes `"user_hr_admin"`.
+4. `session.ts:18-19` does the same for the tenant: `"tenant_northstar"`.
+5. `session.ts:20` finds `demoSessions.user_hr_admin`, an `HR_ADMIN`.
+6. `session.ts:26` passes: the tenant matches.
+7. `employee-service.ts:30-34` passes: HR_ADMIN may view directories.
+8. Returns `200` with the whole northstar directory, including compensation.
+
+Scratch test S1 confirms steps 3-6. Fix: finding A1.
+
+## Flow: Queue a sync job
+
+1. `src/components/integrations/integration-operations-panel.tsx:166-183` — the "Queue sync job" button parses the textarea as JSON in the browser (`JSON.parse`, line 172). A parse error sets `payloadError` and stops (lines 173-176).
+2. `src/hooks/useIntegrationOps.ts:83-96` — `useQueueIntegrationJob()` posts `{ integrationConfigId, payloadJson }` to `/api/integration-jobs`.
+3. `src/app/api/integration-jobs/route.ts:24-25` — session, then `queueIntegrationJobSchema.parse()` (`integrationSchemas.ts:9-12`).
+4. `src/services/integration-service.ts:55` — `assertIntegrationAccess()`.
+5. `integration-service.ts:58-65` — `findConfigById()` in the tenant; 404 if missing. `isActive` is not checked (test J10, run).
+6. `src/repositories/integration-repository.ts:66-85` — `createJob()` with `status: "QUEUED"` and `requestedByUserId` from the session.
+7. Returns `201` via `created()` (`src/lib/http/api-response.ts:15-17`). No audit row (test J12, run).
+8. `useIntegrationOps.ts:94` invalidates both dashboard queries (`invalidateDashboard`, lines 51-57).
+
+Note (by reading): `payloadError` is never cleared after a later successful queue, so an old error message can stay on screen.
+
+## Flow: Process a job that is set to fail (run)
+
+1. Seeded `job_failed_workday` is FAILED with `payloadJson: { source: "manual-admin-trigger", simulateFailure: true }` (`prisma/seed.ts:390-404`).
+2. Operator clicks "Retry job" (`integration-operations-panel.tsx:257-268`). The button is enabled only for FAILED/RETRY_REQUIRED (line 260), mirroring the server rule.
+3. `retryJob()` -> `queueRetry()` sets QUEUED, clears `errorMessage`/`startedAt`/`finishedAt`, `attemptCount` 2 -> 3 (`integration-repository.ts:119-128`).
+4. Log "Job manually queued for retry." and audit `INTEGRATION_JOB_RETRIED` (`integration-service.ts:104-120`).
+5. Operator clicks "Process queued jobs" (`integration-operations-panel.tsx:48-53`, `batchSize: 5`).
+6. `claimQueuedJobs()` picks it up (oldest first, `integration-repository.ts:153`) and marks it RUNNING.
+7. `process-queued-integration-jobs.ts:25-29` sees `simulateFailure` truthy.
+8. `completeJob(..., success: false, errorMessage: "Simulated vendor-side failure while processing queued job.")` -> FAILED (`integration-repository.ts:177-187`).
+9. `addLog(level: "ERROR", "Job failed during worker processing.")` (`process-queued-integration-jobs.ts:39-45`).
+10. The job is FAILED again with `attemptCount: 3`. Because retry never edits the payload, this loop repeats forever. Test J5 runs steps 6-9.
+
+## Flow: Two sweeps race for the same job (run against an in-memory db double)
+
+Two requests A and B to `POST /api/integration-jobs/process` arrive together. One job `j1` is QUEUED.
+
+| Time | Request A | Request B | Row `j1` |
+| --- | --- | --- | --- |
+| t1 | `findMany(status: QUEUED)` -> `[j1]` (`integration-repository.ts:135`) | | QUEUED |
+| t2 | | `findMany(status: QUEUED)` -> `[j1]` | QUEUED |
+| t3 | `updateMany(id: j1)` -> RUNNING (line 158) | | RUNNING |
+| t4 | | `updateMany(id: j1)` -> RUNNING (no status condition, so count 1) | RUNNING |
+| t5 | `completeJob(j1)` -> SUCCEEDED (line 177) | | SUCCEEDED |
+| t6 | `addLog("Job completed during worker processing.")` | `completeJob(j1)` -> SUCCEEDED again | SUCCEEDED |
+| t7 | returns `[j1]` | `addLog(...)` again; returns `[j1]` | SUCCEEDED, 2 logs |
+
+Test J1 reproduces this: both responses contain the job and two completion logs exist. Fix: finding L1 in request-lifecycle.md.
+
+## Flow: Sweep crashes halfway (run)
+
+1. Two jobs are QUEUED.
+2. `claimQueuedJobs()` marks **both** RUNNING before processing either (`integration-repository.ts:157-168`).
+3. `completeJob()` for the first throws (a DB error, for example).
+4. The `for` loop in `process-queued-integration-jobs.ts:24` is aborted; nothing catches the error.
+5. `handleRouteError()` returns 500.
+6. Both jobs stay RUNNING. The next sweep ignores them (it selects QUEUED). "Retry job" is disabled in the UI (line 260) and the server would answer 409 "Current status: RUNNING" (`integration-service.ts:88-93`).
+
+Test J9 reproduces steps 2-6. Fix: finding L2.
+
+## Flow: Self-review card shows the wrong state (by reading)
+
+1. Sam submits for `cycle_2026_h1` successfully; the assignment is now SUBMITTED (`review-repository.ts:108`).
+2. `useSubmitSelfReview` invalidates `["review-cycles", activeSessionId]` (`useReviewCycles.ts:70-72`).
+3. `GET /api/review-cycles` returns the same cycle with tenant-wide counts and no per-user status (`review-repository.ts:33-45`).
+4. `useReviewCycles.ts:39-40` sets `selfAssignmentStatus: cycle.status === "ACTIVE" ? "AVAILABLE" : cycle.status`.
+5. The card (`review-cycle-panel.tsx:66`) still shows "AVAILABLE". Clicking submit again gets 409 "already been submitted".
+
+Fix sketch: have `listCycles` include the caller's SELF assignment status (`where: { reviewerUserId: ctx.actorUserId, type: "SELF" }` inside the include) and stop inventing it in the hook.
+
+## Flow: Switching the demo role
+
+1. `src/components/shell/app-shell.tsx:84` — the select calls `setActiveSessionId(id)`.
+2. `src/components/providers/demo-session-provider.tsx:54-58` — inside `startTransition`, update state and write `localStorage["hr-control-center-demo-session"]`.
+3. The memoised context value (lines 49-67) gets new `headers` and `activeSessionId`.
+4. Every query key includes `activeSessionId` (`useEmployees.ts:22`, `useReviewCycles.ts:18`, `useIntegrationOps.ts:63,75`), so React Query fetches fresh data per role instead of showing another role's cache.
+5. On first load, the provider reads `localStorage` in its `useState` initializer (lines 38-47). On the server it returns `"user_hr_admin"` (line 40). If the stored role differs, the first client render can disagree with the server HTML (a hydration mismatch in the shell's role label). (by reading; not run)
